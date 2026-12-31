@@ -47,6 +47,15 @@
 #overlay .card a{color:#d8b98b!important}
 @media(max-width:480px){#overlay #startExperience{width:100%}}
 @media(prefers-reduced-motion:reduce){#overlay #startExperience{transition:none}}
+/* Startup, fallback and restart controls (never overlay the immersive AR canvas). */
+#startupStatus{color:#c2c6c3;font-size:13px;line-height:1.55;margin:9px auto 10px;max-width:430px;min-height:1.6em}
+#overlay .dream-ar-back{display:inline-block;font-size:13px;margin:9px auto 0;text-decoration:none}
+#overlay .dream-ar-back:hover{text-decoration:underline}
+#experienceControls{position:fixed;top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));z-index:18;display:flex;align-items:center;gap:7px;max-width:calc(100% - 24px);color:#f2ece0;font:12px/1.35 system-ui,sans-serif}
+#experienceControls[hidden]{display:none}
+#experienceControls span{padding:8px 10px;background:#10171ce6;border:1px solid #d8b98b38;border-radius:6px;max-width:60vw}
+#exitExperience{font:600 12px/1.35 system-ui,sans-serif;color:#f2ece0;padding:9px 13px;background:#10171ce6;border:1px solid #d8b98b38;border-radius:99px;margin:0;cursor:pointer}
+#exitExperience:focus-visible{outline:2px solid #d8b98b;outline-offset:3px}
 </style>
 </head>
 
@@ -59,9 +68,9 @@
     <p style="margin:0 0 20px 0;opacity:.9;font-size:18px;">
       
     </p>
-    <button id="startExperience">🌟 Iniciar experiencia</button>
-    <div class="small" id="log"></div>
-
+    <p id="startupStatus" role="status" aria-live="polite">Preparando la experiencia…</p>
+    <button id="startExperience" aria-describedby="startupStatus" disabled>🌟 Iniciar experiencia</button>
+    <a class="dream-ar-back" href="https://rafgim2.github.io/DREAMSAR/">Volver a Dreams AR ↗</a>
     <div class="small" id="log"></div>
       <div style="margin-top:18px; text-align:right; font-size:14px; opacity:.75;">
       <a href="https://www.youtube.com/@rafgim" target="_blank" style="color:#ffd27a; text-decoration:none;">
@@ -72,6 +81,22 @@
 </div>
 </div>
 
+<div id="experienceControls" hidden>
+  <button id="exitExperience" type="button">← Volver</button>
+  <span id="displayMode">Vista en pantalla</span>
+</div>
+<script>
+  // If a CDN/module fails to initialize, provide a recovery path rather than an inert button.
+  setTimeout(() => {
+    const start = document.getElementById("startExperience"), stat = document.getElementById("startupStatus");
+    if (start && start.dataset.ready !== "1") {
+      stat.textContent = "No se ha podido preparar la experiencia. Comprueba tu conexión e inténtalo de nuevo.";
+      start.disabled = false;
+      start.textContent = "Reintentar carga";
+      start.onclick = () => location.reload();
+    }
+  }, 15000);
+</script>
 <script type="module">
 import * as THREE from "https://unpkg.com/three@0.160.0/build/three.module.js";
 import { VIDEO_URL, CUES } from "./cues.js";
@@ -129,10 +154,9 @@ scene.add(new THREE.HemisphereLight(0xffffff, 0x222222, 1.2));
 
 // ==================== VIDEO + AUDIO ====================
 const video = document.createElement("video");
-video.src = VIDEO_URL;
 video.crossOrigin = "anonymous";
 video.loop = false; // ✅ NO LOOP
-video.preload = "auto";
+video.preload = "metadata";
 video.playsInline = true;
 video.setAttribute("playsinline","");
 video.setAttribute("webkit-playsinline","");
@@ -144,31 +168,20 @@ video.style.left = "-9999px";
 video.style.top = "-9999px";
 video.width = 1; video.height = 1;
 document.body.appendChild(video);
+video.src = VIDEO_URL;
 
 video.addEventListener("error", () => {
   const e = video.error;
   log("❌ Error video: " + (e ? (e.code + " " + e.message) : "desconocido"));
+  if (experienceActive) void stopExperience("Se interrumpió el vídeo. Comprueba la conexión y vuelve a intentarlo.");
 });
 
 const videoTex = new THREE.VideoTexture(video);
 videoTex.colorSpace = THREE.SRGBColorSpace;
 
 // ✅ Al terminar: salir de AR/VR automáticamente
-video.addEventListener("ended", async () => {
-  log("⏹ Vídeo finalizado → saliendo de la experiencia");
-
-  const s = renderer.xr.getSession?.();
-  if (s){
-    try{ await s.end(); }catch{}
-  }
-
-  overlay.style.display = "grid";
-  btnAR.disabled = true;
-  btnVR.disabled = true;
-
-  // ✅ Permite reiniciar SIN recargar:
-  NEEDS_RELOAD_AFTER_END = true; // (mantengo el nombre para no romper nada existente)
-  resetExperienceState();
+video.addEventListener("ended", () => {
+  void stopExperience("Experiencia finalizada. Puedes iniciarla de nuevo.");
 });
 
 // ===== Máscara redondeada para recortar el vídeo =====
@@ -1511,11 +1524,30 @@ function resetExperienceState(){
   }catch{}
   resetMidiHapticsState();
   resetParticlesState();
+  prevVideoT = 0;
+  nextCue = 0;
+  for (const o of textObjects) {
+    scene.remove(o.plane);
+    o.plane.geometry.dispose();
+    o.mat.dispose();
+    o.texture.dispose();
+    if (o.glowMesh) {
+      scene.remove(o.glowMesh);
+      o.glowMesh.geometry.dispose();
+      o.glowMesh.material.dispose();
+    }
+  }
+  textObjects.length = 0;
+  activeObj = null;
+  frameEnergy = 0; framePhase = 0;
+  titleAcc = 0; cometTrailAcc = 0; cometInited = false;
 }
 
 
 // ==================== RENDER LOOP ====================
+let experienceActive = false;
 renderer.setAnimationLoop(()=>{
+  if (!experienceActive) return;
   if (video.readyState >= 2) videoTex.needsUpdate = true;
 
   scene.updateMatrixWorld(true);
@@ -1551,117 +1583,148 @@ renderer.setAnimationLoop(()=>{
 
 // ==================== BOTONES ====================
 const btnStart = document.getElementById("startExperience");
+const startupStatus = document.getElementById("startupStatus");
+const experienceControls = document.getElementById("experienceControls");
+const displayMode = document.getElementById("displayMode");
+const btnExit = document.getElementById("exitExperience");
+let activeSession = null, phase = "menu", runSerial = 0, arSupported = null;
 
-// ✅ Si la experiencia ya terminó, recargamos en el siguiente "Iniciar" (gesto de usuario)
-let NEEDS_RELOAD_AFTER_END = false;
-
-
-
-async function enter(mode){
-  const s = await navigator.xr.requestSession(mode,{
-    optionalFeatures:["local-floor","bounded-floor","hand-tracking"]
-  });
-  renderer.xr.setSession(s);
-
-  // ✅ aplica tamaño correcto según tipo de XR (móvil vs visor)
-  applyParticlePointSize(s);
-
-  mapGrips(s);
-  updateHaptics(s);
-
-  s.addEventListener("inputsourceschange", () => {
-    mapGrips(s);
-    updateHaptics(s);
-
-    // ✅ re-evalúa: algunos móviles cambian inputSources tarde
-    applyParticlePointSize(s);
-  });
-
-  s.addEventListener("end", () => {
-    overlay.style.display = "grid";
-    NEEDS_RELOAD_AFTER_END = true;
-    applyParticlePointSize(null);
-    resetExperienceState();
-  });
-
-  overlay.style.display = "none";
+function menuText(message) {
+  startupStatus.textContent = message || (arSupported === false
+    ? "Vista en pantalla disponible. La realidad aumentada requiere un dispositivo y navegador compatibles con WebXR."
+    : "En un dispositivo compatible se abrirá la realidad aumentada; en los demás, podrás verla en pantalla.");
 }
-
-btnStart.onclick = async () => {
-  if (NEEDS_RELOAD_AFTER_END) {
-    // Ya se terminó una sesión anterior: reinicia estado interno (sin recargar)
-    NEEDS_RELOAD_AFTER_END = false;
-    resetExperienceState();
+function showMenu(message) {
+  experienceActive = false;
+  phase = "menu";
+  overlay.style.display = "grid";
+  experienceControls.hidden = true;
+  btnStart.textContent = "🌟 Iniciar experiencia";
+  btnStart.disabled = false;
+  menuText(message);
+}
+async function stopExperience(message) {
+  const serial = ++runSerial;
+  const session = activeSession;
+  activeSession = null;
+  phase = "stopping";
+  experienceActive = false;
+  btnStart.disabled = true;
+  experienceControls.hidden = true;
+  try { resetExperienceState(); } catch(e) { log("⚠️ Reinicio: " + (e?.message || e)); }
+  if (session) {
+    try { await session.end(); } catch(e) { log("⚠️ Cierre XR: " + (e?.message || e)); }
   }
-
-  try {
-    loadPristinaFontNonBlocking();
-    drawGradient(0, 0);
-
-    // en modo plano
+  if (serial === runSerial) {
     applyParticlePointSize(null);
+    showMenu(message);
+  }
+}
+function settle(promise) {
+  return Promise.resolve(promise).then(value=>({ok:true,value}),error=>({ok:false,error}));
+}
+function callSettled(fn) {
+  try { return settle(fn()); } catch(error) { return Promise.resolve({ok:false,error}); }
+}
+// Resolve optional XR support before the click; never wait for downloads before requesting XR.
+if (navigator.xr && typeof navigator.xr.isSessionSupported === "function") {
+  callSettled(() => navigator.xr.isSessionSupported("immersive-ar")).then(result=>{
+    arSupported = !!(result.ok && result.value);
+    if (phase === "menu") menuText();
+  });
+} else { arSupported = false; }
 
+async function startExperience() {
+  if (phase !== "menu") return;
+  const serial = ++runSerial;
+  phase = "starting";
+  btnStart.disabled = true;
+  btnStart.textContent = "Preparando…";
+  menuText("Preparando vídeo y dispositivo…");
+  try {
+    resetExperienceState();
+    loadPristinaFontNonBlocking(); drawGradient(0, 0); applyParticlePointSize(null);
     video.muted = false;
     video.volume = 1.0;
-    await video.play();
-    log("▶ Vídeo iniciado (con sonido)");
-
-// ✅ Ahora que el usuario ha iniciado, mostramos la escena
-screen.visible = true;
-frameGroup.visible = true;
-points.visible = true; // opcional: partículas
-
-    try{
-      log("⏳ Cargando MIDI derecha...");
-      rightTimes = await loadMidiTimes(MIDI_RIGHT_URL);
-      log("✅ MIDI derecha OK (" + rightTimes.length + " notas)");
-
-      log("⏳ Cargando MIDI izquierda...");
-      leftTimes = await loadMidiTimes(MIDI_LEFT_URL);
-      log("✅ MIDI izquierda OK (" + leftTimes.length + " notas)");
-
-      const mr = Math.max(0, video.currentTime - MIDI_OFFSET_RIGHT);
-      const ml = Math.max(0, video.currentTime - MIDI_OFFSET_LEFT);
-      rightIdx = resyncIndex(rightTimes, mr);
-      leftIdx  = resyncIndex(leftTimes,  ml);
-
-      log("🟣 Listo. Offsets: R=" + MIDI_OFFSET_RIGHT + "s, L=" + MIDI_OFFSET_LEFT + "s");
-
-      // auto enter AR
-      try{
-        const ok = await navigator.xr.isSessionSupported("immersive-ar");
-        if(ok) await enter("immersive-ar");
-        else log("AR no soportado");
-      }catch(e){ log("AR error: "+e.message); }
-
-      log(("vibrate" in navigator) ? "📳 Vibración móvil disponible" : "ℹ️ Vibración móvil NO disponible (iOS suele bloquear)");
-    }catch(e){
-      log("⚠️ MIDI/háptica no disponibles: " + (e?.message || e));
+    // Both calls are initiated synchronously from the user's press to retain transient activation.
+    const playback = callSettled(() => video.play());
+    const sessionRequest = arSupported !== false && navigator.xr?.requestSession
+      ? callSettled(() => navigator.xr.requestSession("immersive-ar",{optionalFeatures:["local-floor","bounded-floor","hand-tracking"]}))
+      : Promise.resolve({ok:true,value:null});
+    
+    const [media, xr] = await Promise.all([playback,sessionRequest]);
+    let session = xr.ok ? xr.value : null;
+    if (serial !== runSerial) {
+      if (session) try { await session.end(); } catch {}
+      return;
     }
-
+    activeSession = session;
+    if (!media.ok) {
+      log("❌ No se pudo iniciar el vídeo: " + (media.error?.message || media.error));
+      await stopExperience("No se pudo reproducir el vídeo. Comprueba la conexión y vuelve a pulsar Iniciar.");
+      return;
+    }
+    if (!xr.ok) log("AR no disponible: " + (xr.error?.message || xr.error));
+    if (session) {
+      // A session can end during renderer initialization; close/reset exactly once.
+      session.addEventListener("end", () => {
+        if (activeSession !== session) return;
+        activeSession = null;
+        void stopExperience("Experiencia finalizada. Puedes iniciarla de nuevo.");
+      }, {once:true});
+      try {
+        await renderer.xr.setSession(session);
+        if (serial !== runSerial || activeSession !== session) return;
+        applyParticlePointSize(session);
+        mapGrips(session);
+        updateHaptics(session);
+        session.addEventListener("inputsourceschange", () => {
+          if (activeSession !== session) return;
+          mapGrips(session);
+          updateHaptics(session);
+          applyParticlePointSize(session);
+        });
+      } catch(e) {
+        log("⚠️ AR no pudo iniciarse: " + (e?.message || e));
+        activeSession = null;
+        try { await session.end(); } catch {}
+        session = null;
+      }
+    }
+    if (serial !== runSerial) return;
+    // A permission dialog can take several seconds; start from the beginning once the view is ready.
+    try { if (video.currentTime > .08) video.currentTime = 0; } catch {}
     
-    
-
-  } catch (e) {
+    screen.visible = true; frameGroup.visible = true; points.visible = true;
+    if (!session) {
+      applyParticlePointSize(null);
+      displayMode.textContent = xr.ok && !xr.value ? "Vista en pantalla" : "Vista en pantalla · AR no disponible";
+      experienceControls.hidden = false;
+    }
+    overlay.style.display = "none";
+    phase = "playing";
+    experienceActive = true;
+    // Haptics are optional, and one missing MIDI asset must not block playback.
+    Promise.allSettled([loadMidiTimes(MIDI_RIGHT_URL),loadMidiTimes(MIDI_LEFT_URL)]).then(results => {
+      if (serial !== runSerial || phase !== "playing") return;
+      rightTimes = results[0].status === "fulfilled" ? results[0].value : [];
+      leftTimes = results[1].status === "fulfilled" ? results[1].value : [];
+      rightIdx = resyncIndex(rightTimes, Math.max(0,video.currentTime-MIDI_OFFSET_RIGHT));
+      leftIdx = resyncIndex(leftTimes, Math.max(0,video.currentTime-MIDI_OFFSET_LEFT));
+      if (results.some(r=>r.status==="rejected")) log("⚠️ Parte de la háptica no está disponible.");
+    });
+  } catch(e) {
     log("❌ No se pudo iniciar: " + (e?.message || e));
+    if (serial === runSerial) await stopExperience("No se pudo iniciar. Inténtalo de nuevo.");
   }
-};
-
-// ✅ Si venimos de un reinicio post-experiencia, auto-iniciamos tras recargar
-btnAR.onclick = async () => {
-  try{
-    const ok = await navigator.xr.isSessionSupported("immersive-ar");
-    if (!ok) throw new Error("immersive-ar no soportado en este navegador");
-    await enter("immersive-ar");
-  }catch(e){
-    log("❌ AR: " + (e?.message || e));
-  }
-};
-
-btnVR.onclick = async () => {
-  try{ await enter("immersive-vr"); }
-  catch(e){ log("❌ VR: " + (e?.message || e)); }
-};
+}
+btnStart.onclick = startExperience;
+btnExit.onclick = () => { if (phase === "playing") void stopExperience("Experiencia detenida. Puedes iniciarla de nuevo."); };
+window.addEventListener("keydown", e => {
+  if (e.key === "Escape" && phase === "playing" && !activeSession) void stopExperience("Experiencia detenida.");
+});
+btnStart.dataset.ready = "1";
+showMenu();
 
 window.addEventListener("resize", ()=>{
   camera.aspect = innerWidth/innerHeight;
